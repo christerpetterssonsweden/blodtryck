@@ -137,7 +137,7 @@
 // ---------- Inställningar i koden ----------
 // Modeller prövas i ordning; om en modell inte finns provas nästa.
 const GEMINI_MODELS = ['gemini-3.5-flash', 'gemini-2.5-flash'];
-const TOTAL = 28;
+const TOTAL = 28;           // reserv om skriptet inte skickar med "total"
 const GEMINI_TIMEOUT_MS = 25000;
 const SAVE_TIMEOUT_MS = 20000;
 
@@ -149,6 +149,8 @@ function getSetting(k) { try { return localStorage.getItem(k) || ''; } catch (e)
 function setSetting(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 
 let seriesCount = null;     // antal sparade mätningar, om känt
+let seriesTotal = TOTAL;    // seriens längd; skriptets värde har företräde
+let measurementId = null;   // unikt id per mätning, så att en omsändning inte sparas två gånger
 let imageBase64 = null;
 let readRun = 0;            // skiljer pågående avläsningar åt vid "Ta om"
 let saving = false;
@@ -171,13 +173,14 @@ async function refreshHome() {
     const data = await fetchJson(getSetting('scriptUrl'), { method: 'GET' }, 10000);
     if (data.status !== 'ok') throw new Error(data.message || 'Fel från skriptet');
     seriesCount = data.count;
-    if (data.count >= TOTAL) {
+    if (Number.isInteger(data.total) && data.total > 0) seriesTotal = data.total;
+    if (data.count >= seriesTotal) {
       $('homeStatus').textContent = '';
-      notice.textContent = 'Mätserien är full (' + TOTAL + ' av ' + TOTAL + '). Arkivera den i Sheetet och töm datarader i "Aktuell mätserie" innan du mäter igen.';
+      notice.textContent = 'Mätserien är full (' + seriesTotal + ' av ' + seriesTotal + '). Arkivera den i Sheetet och töm datarader i "Aktuell mätserie" innan du mäter igen.';
       notice.hidden = false;
       $('shootBtn').setAttribute('aria-disabled', 'true');
     } else {
-      $('homeStatus').textContent = 'Nästa mätning: ' + (data.count + 1) + ' av ' + TOTAL;
+      $('homeStatus').textContent = 'Nästa mätning: ' + (data.count + 1) + ' av ' + seriesTotal;
     }
   } catch (err) {
     $('homeStatus').className = 'status err';
@@ -187,7 +190,10 @@ async function refreshHome() {
 
 // Gör etiketten tillgänglig med tangentbord/skärmläsare
 $('shootBtn').addEventListener('keydown', e => {
-  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('photoInput').click(); }
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    if ($('shootBtn').getAttribute('aria-disabled') !== 'true') $('photoInput').click();
+  }
 });
 $('shootBtn').addEventListener('click', e => {
   if ($('shootBtn').getAttribute('aria-disabled') === 'true') e.preventDefault();
@@ -203,6 +209,7 @@ $('photoInput').addEventListener('change', async () => {
 
 async function startReview(file) {
   const run = ++readRun;
+  measurementId = newId();
   ['sys', 'dia', 'pulse'].forEach(id => { $(id).value = ''; });
   $('saveStatus').textContent = '';
   $('saveStatus').className = 'status';
@@ -332,12 +339,16 @@ function valuesOk() {
   const s = parseInt($('sys').value, 10), d = parseInt($('dia').value, 10), p = parseInt($('pulse').value, 10);
   return [s, d, p].every(Number.isInteger) && s >= 50 && s <= 300 && d >= 30 && d <= 200 && p >= 20 && p <= 250 && s > d;
 }
-function updateSaveEnabled() { $('saveBtn').disabled = saving || !valuesOk(); }
+function updateSaveEnabled() {
+  $('saveBtn').disabled = saving || !valuesOk();
+  $('retakeBtn').disabled = saving;   // inte lämna skärmen mitt i en sparning
+}
 ['sys', 'dia', 'pulse'].forEach(id => $(id).addEventListener('input', () => {
   $('saveStatus').textContent = ''; updateSaveEnabled();
 }));
 
 $('retakeBtn').addEventListener('click', () => {
+  if (saving) return;
   readRun++;                       // kasta pågående avläsning
   imageBase64 = null;
   show('home');
@@ -356,6 +367,7 @@ $('saveBtn').addEventListener('click', async () => {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
+        id: measurementId,
         systolic: parseInt($('sys').value, 10),
         diastolic: parseInt($('dia').value, 10),
         pulse: parseInt($('pulse').value, 10)
@@ -363,6 +375,8 @@ $('saveBtn').addEventListener('click', async () => {
     }, SAVE_TIMEOUT_MS);
 
     if (data.status === 'success') {
+      measurementId = null;
+      if (Number.isInteger(data.total) && data.total > 0) seriesTotal = data.total;
       $('doneText').textContent = 'Sparad. Detta var mätning ' + data.count + ' av ' + data.total + '.';
       $('doneSub').textContent = data.count >= data.total ? 'Serien är klar.' : '';
       show('done');
@@ -383,7 +397,7 @@ function setSaveError(msg) { $('saveStatus').className = 'status err'; $('saveSt
 $('doneBtn').addEventListener('click', () => { show('home'); refreshHome(); });
 
 // ---------- Inställningar ----------
-$('gearBtn').addEventListener('click', openSettings);
+$('gearBtn').addEventListener('click', () => { if (!saving) openSettings(); });
 function openSettings() {
   $('apiKey').value = getSetting('apiKey');
   $('scriptUrl').value = getSetting('scriptUrl');
@@ -402,6 +416,10 @@ $('settingsSave').addEventListener('click', () => {
 });
 
 // ---------- Hjälpfunktioner ----------
+function newId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
 function fetchWithTimeout(url, opts, ms) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);

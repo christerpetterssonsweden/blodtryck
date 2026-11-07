@@ -1,6 +1,6 @@
 // Enkel service worker: gör appen installerbar och startbar även utan nät.
 // Nätverket först, så nya versioner av appen slår igenom direkt.
-const CACHE = 'blodtryck-v1';
+const CACHE = 'blodtryck-v2';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -19,9 +19,17 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
   e.respondWith(
     fetch(req).then(res => {
-      const copy = res.clone();
-      caches.open(CACHE).then(c => c.put(req, copy));
+      // Spara bara lyckade svar, så att t.ex. en 404 inte ersätter en fungerande kopia
+      if (res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE).then(c => c.put(req, copy));
+      }
       return res;
-    }).catch(() => caches.match(req).then(r => r || caches.match('./')))
+    }).catch(() => caches.match(req).then(r => {
+      if (r) return r;
+      // Startsidan är reserv bara för sidnavigering, inte för bilder och andra filer
+      if (req.mode === 'navigate') return caches.match('./');
+      return Response.error();
+    }))
   );
 });
