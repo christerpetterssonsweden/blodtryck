@@ -152,6 +152,7 @@ let seriesCount = null;     // antal sparade mätningar, om känt
 let seriesTotal = TOTAL;    // seriens längd; skriptets värde har företräde
 let measurementId = null;   // unikt id per mätning, så att en omsändning inte sparas två gånger
 let imageBase64 = null;
+let thumbUrl = null;        // objekt-URL för miniatyren; släpps när fotot inte längre visas
 let readRun = 0;            // skiljer pågående avläsningar åt vid "Ta om"
 let saving = false;
 
@@ -215,14 +216,15 @@ async function startReview(file) {
   $('saveStatus').className = 'status';
   $('readStatus').className = 'status';
   $('readStatus').textContent = 'Läser av fotot …';
-  $('thumb').removeAttribute('src');
+  releaseThumb();
   updateSaveEnabled();
   show('review');
 
   try {
     const { base64, url } = await prepareImage(file);
-    if (run !== readRun) return;
+    if (run !== readRun) { URL.revokeObjectURL(url); return; }
     imageBase64 = base64;
+    thumbUrl = url;
     $('thumb').src = url;
   } catch (err) {
     if (run !== readRun) return;
@@ -254,6 +256,11 @@ async function startReview(file) {
   updateSaveEnabled();
 }
 
+function releaseThumb() {
+  $('thumb').removeAttribute('src');
+  if (thumbUrl) { URL.revokeObjectURL(thumbUrl); thumbUrl = null; }
+}
+
 function manualFallback(msg) {
   $('readStatus').className = 'status err';
   $('readStatus').textContent = msg;
@@ -275,7 +282,7 @@ function prepareImage(file) {
       const dataUrl = c.toDataURL('image/jpeg', 0.85);
       resolve({ base64: dataUrl.split(',')[1], url: url });
     };
-    img.onerror = () => reject(new Error('bild'));
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('bild')); };
     img.src = url;
   });
 }
@@ -319,12 +326,7 @@ async function readWithGemini(base64) {
       const err = new Error('nät'); err.detail = 'inget svar från Gemini'; throw err;
     }
     if (res.status === 404) { lastErr = Object.assign(new Error('modell'), { detail: 'modellen ' + model + ' finns inte' }); continue; }
-    if (!res.ok) {
-      let detail = 'Gemini svarade ' + res.status;
-      if (res.status === 429) detail = 'gränsen för gratisnivån är nådd';
-      if (res.status === 400 || res.status === 403) detail = 'kontrollera API-nyckeln i ⚙';
-      throw Object.assign(new Error('http'), { detail: detail });
-    }
+    if (!res.ok) throw Object.assign(new Error('http'), { detail: await geminiErrorDetail(res) });
     const json = await res.json();
     const text = json && json.candidates && json.candidates[0] && json.candidates[0].content &&
                  json.candidates[0].content.parts && json.candidates[0].content.parts[0].text;
@@ -332,6 +334,20 @@ async function readWithGemini(base64) {
     return JSON.parse(text);
   }
   throw lastErr || new Error('ingen modell');
+}
+
+// Tolkar Geminis felsvar. "Kontrollera API-nyckeln" visas bara när felet faktiskt gäller nyckeln.
+async function geminiErrorDetail(res) {
+  let err = {};
+  try { err = ((await res.json()) || {}).error || {}; } catch (e) {}
+  const reasons = (err.details || []).map(d => d && d.reason).filter(Boolean);
+  const msg = String(err.message || '');
+  if (reasons.includes('API_KEY_INVALID') || /api key not valid/i.test(msg)) return 'API-nyckeln är ogiltig, kontrollera den i ⚙';
+  if (reasons.some(r => /^API_KEY_/.test(r)) || (res.status === 403 && /api key|referer/i.test(msg))) return 'API-nyckeln har inte behörighet, kontrollera den i ⚙ och nyckelns begränsningar';
+  if (res.status === 403) return 'Gemini nekade åtkomst (403)';
+  if (res.status === 429) return 'gränsen för gratisnivån är nådd';
+  if (res.status >= 500) return 'Gemini har tillfälliga problem (' + res.status + '), försök igen';
+  return 'Gemini svarade ' + res.status + (msg ? ': ' + msg.slice(0, 120) : '');
 }
 
 // ---------- Granska och spara ----------
@@ -351,6 +367,7 @@ $('retakeBtn').addEventListener('click', () => {
   if (saving) return;
   readRun++;                       // kasta pågående avläsning
   imageBase64 = null;
+  releaseThumb();
   show('home');
   refreshHome();
   $('photoInput').click();         // öppna kameran direkt igen
@@ -394,7 +411,7 @@ $('saveBtn').addEventListener('click', async () => {
 
 function setSaveError(msg) { $('saveStatus').className = 'status err'; $('saveStatus').textContent = msg; }
 
-$('doneBtn').addEventListener('click', () => { show('home'); refreshHome(); });
+$('doneBtn').addEventListener('click', () => { imageBase64 = null; releaseThumb(); show('home'); refreshHome(); });
 
 // ---------- Inställningar ----------
 $('gearBtn').addEventListener('click', () => { if (!saving) openSettings(); });
