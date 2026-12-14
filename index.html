@@ -135,8 +135,11 @@
 'use strict';
 
 // ---------- Inställningar i koden ----------
-// Modeller prövas i ordning; om en modell inte finns provas nästa.
-const GEMINI_MODELS = ['gemini-3.5-flash', 'gemini-2.5-flash'];
+// Modeller prövas i ordning. Om en modell saknas, är överbelastad (503) eller
+// har slut på gratiskvot (429) provas nästa.
+const GEMINI_MODELS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+const GEMINI_TOTAL_MS = 45000;      // längsta total väntan på avläsning, alla försök
+const GEMINI_RETRY_DELAY_MS = 1500; // paus före nytt försök med samma modell vid 5xx
 const TOTAL = 28;           // reserv om skriptet inte skickar med "total"
 const GEMINI_TIMEOUT_MS = 25000;
 const SAVE_TIMEOUT_MS = 20000;
@@ -237,7 +240,9 @@ async function startReview(file) {
     return;
   }
   try {
-    const v = await readWithGemini(imageBase64);
+    const v = await readWithGemini(imageBase64, msg => {
+      if (run === readRun) $('readStatus').textContent = msg;
+    });
     if (run !== readRun) return;
     let filled = 0;
     [['sys', v.systolic], ['dia', v.diastolic], ['pulse', v.pulse]].forEach(([id, val]) => {
@@ -287,7 +292,7 @@ function prepareImage(file) {
   });
 }
 
-async function readWithGemini(base64) {
+async function readWithGemini(base64, onProgress) {
   const body = {
     contents: [{
       parts: [
@@ -312,28 +317,48 @@ async function readWithGemini(base64) {
     }
   };
 
+  const fail = detail => Object.assign(new Error('gemini'), { detail: detail });
+  const deadline = Date.now() + GEMINI_TOTAL_MS;
+  const payload = JSON.stringify(body);
   let lastErr = null;
-  for (const model of GEMINI_MODELS) {
+
+  for (let i = 0; i < GEMINI_MODELS.length; i++) {
+    const model = GEMINI_MODELS[i];
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
-    let res;
-    try {
-      res = await fetchWithTimeout(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': getSetting('apiKey') },
-        body: JSON.stringify(body)
-      }, GEMINI_TIMEOUT_MS);
-    } catch (e) {
-      const err = new Error('nät'); err.detail = 'inget svar från Gemini'; throw err;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const left = deadline - Date.now();
+      if (left < 3000) throw lastErr || fail('inget svar från Gemini');
+      if (i > 0 || attempt > 1) onProgress && onProgress('Gemini är upptaget, försöker igen …');
+
+      let res;
+      try {
+        res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': getSetting('apiKey') },
+          body: payload
+        }, Math.min(GEMINI_TIMEOUT_MS, left));
+      } catch (e) {
+        if (e && e.name === 'AbortError') { lastErr = fail('inget svar från Gemini'); break; } // nästa modell
+        throw fail('ingen nätverksanslutning');
+      }
+
+      if (res.ok) {
+        const json = await res.json();
+        const text = json && json.candidates && json.candidates[0] && json.candidates[0].content &&
+                     json.candidates[0].content.parts && json.candidates[0].content.parts[0].text;
+        if (!text) throw fail('tomt svar');
+        return JSON.parse(text);
+      }
+
+      const detail = res.status === 404 ? 'modellen ' + model + ' finns inte' : await geminiErrorDetail(res);
+      lastErr = fail(detail);
+      if (res.status >= 500 && attempt === 1) { await sleep(GEMINI_RETRY_DELAY_MS); continue; } // samma modell en gång till
+      if (res.status >= 500 || res.status === 404 || res.status === 429) break;                  // nästa modell
+      throw lastErr;                                                                             // t.ex. nyckelfel: ge upp
     }
-    if (res.status === 404) { lastErr = Object.assign(new Error('modell'), { detail: 'modellen ' + model + ' finns inte' }); continue; }
-    if (!res.ok) throw Object.assign(new Error('http'), { detail: await geminiErrorDetail(res) });
-    const json = await res.json();
-    const text = json && json.candidates && json.candidates[0] && json.candidates[0].content &&
-                 json.candidates[0].content.parts && json.candidates[0].content.parts[0].text;
-    if (!text) throw Object.assign(new Error('tomt'), { detail: 'tomt svar' });
-    return JSON.parse(text);
   }
-  throw lastErr || new Error('ingen modell');
+  throw lastErr || fail('ingen modell svarade');
 }
 
 // Tolkar Geminis felsvar. "Kontrollera API-nyckeln" visas bara när felet faktiskt gäller nyckeln.
@@ -437,6 +462,7 @@ function newId() {
   if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
   return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function fetchWithTimeout(url, opts, ms) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
